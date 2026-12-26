@@ -1,0 +1,44 @@
+# =============================================================================
+# OpenHands Autonomous Coding Agent Stack (Isolated Workspace)
+# Routes all LLM traffic through thor-research-lab Model Router (127.0.0.1:8080/v1)
+# Hardened: pinned version, loopback-only (127.0.0.1), no-new-privileges,
+#           strict workspace-only mount.
+# =============================================================================
+services:
+  openhands:
+    image: ${OPENHANDS_IMAGE:-ghcr.io/all-hands-ai/openhands:0.32}
+    container_name: thor-openhands
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - SANDBOX_RUNTIME_CONTAINER_IMAGE=${OPENHANDS_RUNTIME_IMAGE:-docker.all-hands.dev/all-hands-ai/runtime:0.32-nikolaik}
+      - LLM_BASE_URL=${OPENHANDS_LLM_BASE_URL:-http://127.0.0.1:8080/v1}
+      - LLM_MODEL=${OPENHANDS_LLM_MODEL:-openai/lab/coder}
+      - LLM_API_KEY=${OPENHANDS_LLM_API_KEY:-thor-local-router}
+      - WORKSPACE_BASE=${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/workspaces
+      - WORKSPACE_MOUNT_PATH=${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/workspaces
+      - HOST=127.0.0.1
+      - UVICORN_HOST=127.0.0.1
+      - OPENHANDS_PORT=${OPENHANDS_PORT:-3000}
+      - PORT=${OPENHANDS_PORT:-3000}
+      - LOG_ALL_EVENTS=true
+      # Restrict OpenHands from accessing host root; only workspace_base is mounted
+      - SANDBOX_VOLUMES=${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/workspaces:/workspace:rw
+    volumes:
+      # Strict workspace-only host mount (never mount host root or $HOME)
+      - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/workspaces:/opt/workspace_base:rw
+      - openhands_state:/.openhands
+      # Docker socket required if OpenHands launches isolated runtime containers
+      - /var/run/docker.sock:/var/run/docker.sock
+    mem_limit: 4g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${OPENHANDS_PORT:-3000}/alive || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  openhands_state:

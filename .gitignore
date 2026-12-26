@@ -1,0 +1,52 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+.venv/
+.venv-edgellm/
+venv/
+
+# Node / Frontend
+node_modules/
+*.tsbuildinfo
+
+# Testing / tooling
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Environment, secrets, keys, and certificates
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.p12
+*.crt
+
+# Local data, models, and databases
+*.db
+*.sqlite
+*.sqlite*
+*.gguf
+*.safetensors
+*.engine
+*.plan
+*.onnx
+thor-lab-data/
+
+# Logs & OS artifacts
+*.log
+logs/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

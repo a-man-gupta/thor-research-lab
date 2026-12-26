@@ -1,0 +1,158 @@
+name: CI & Supply-Chain Security
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    # Weekly supply-chain re-audit every Monday at 07:00 UTC
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-lint-test-audit:
+    name: Python Lint, Test & Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Verify uv.lock and install frozen dependencies
+        run: |
+          uv lock --check
+          uv sync --frozen --extra dev --extra science --extra security
+
+      - name: Run ruff lint
+        run: uv run ruff check src tests benchmarks
+
+      - name: Run pytest suite
+        run: uv run pytest -v
+
+      - name: Audit Python dependencies (pip-audit --strict)
+        run: |
+          uv export --frozen --no-emit-project --no-hashes --extra dev --extra security -o /tmp/core-reqs.txt
+          uv run pip-audit --strict --no-deps -r /tmp/core-reqs.txt
+          uv export --frozen --no-emit-project --no-hashes --extra dev --extra science --extra security -o /tmp/full-reqs.txt
+          # Temporary documented exception: CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) has no upstream
+          # fix in Pillow yet (latest is 13.0.0) and only impacts PIL.ImageMath on crafted TIFFs.
+          uv run pip-audit --strict --no-deps --ignore-vuln CVE-2026-137940 -r /tmp/full-reqs.txt
+
+      - name: Run Bandit static security analysis
+        run: uv run bandit -r src benchmarks -ll
+
+  frontend-audit-build:
+    name: Frontend Audit & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/thor_lab/web/frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: src/thor_lab/web/frontend/package-lock.json
+
+      - name: Install frozen npm dependencies
+        run: npm ci
+
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=moderate
+
+      - name: Build frontend bundle
+        run: npm run build
+
+  infra-compose-security-check:
+    name: Infra Compose & Secret Hygiene Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize ephemeral CI secrets
+        run: |
+          chmod +x scripts/init_secrets.sh
+          ./scripts/init_secrets.sh
+
+      - name: Validate Docker Compose stacks
+        run: |
+          docker compose --env-file .env -f infra/docker-compose.knowledge.yml config -q
+          docker compose --env-file .env -f infra/docker-compose.inference.yml config -q
+          docker compose --env-file .env -f infra/docker-compose.openhands.yml config -q
+
+      - name: Verify loopback-only bindings, privilege flags & secret hygiene
+        run: |
+          python3 - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          import yaml
+
+          root = Path(".")
+          compose_files = [
+              root / "infra" / "docker-compose.knowledge.yml",
+              root / "infra" / "docker-compose.inference.yml",
+              root / "infra" / "docker-compose.openhands.yml",
+          ]
+          errors = []
+          for cf in compose_files:
+              raw = cf.read_text(encoding="utf-8")
+              if "0.0.0.0" in raw:
+                  errors.append(f"{cf}: contains 0.0.0.0")
+              for weak_rx in (r"PASSWORD:-[^}]*\}", r"NEO4J_AUTH:[^/\n]*/\$\{[^}]*:-[^}]*\}"):
+                  if re.search(weak_rx, raw):
+                      errors.append(f"{cf}: contains hardcoded password default matching {weak_rx}")
+              doc = yaml.safe_load(raw)
+              for svc_name, svc in (doc.get("services") or {}).items():
+                  if "no-new-privileges:true" not in (svc.get("security_opt") or []):
+                      errors.append(f"{cf}:{svc_name}: missing no-new-privileges:true")
+                  for port in svc.get("ports") or []:
+                      if not str(port).startswith("127.0.0.1:"):
+                          errors.append(f"{cf}:{svc_name}: non-loopback port {port}")
+
+          skip_dirs = {".git", ".venv", "node_modules", "dist", "sbom"}
+          skip_files = {".env", "uv.lock", "package-lock.json", "security_audit.sh", "SECURITY.md"}
+          secret_patterns = [
+              re.compile(r"gho_[A-Za-z0-9]{20,}"),
+              re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+              re.compile(r"hf_[A-Za-z0-9]{20,}"),
+              re.compile(r"sk-[A-Za-z0-9]{20,}"),
+              re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"),
+          ]
+          for p in root.rglob("*"):
+              if not p.is_file():
+                  continue
+              rel = p.relative_to(root)
+              if any(part in skip_dirs for part in rel.parts) or p.name in skip_files:
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              for rx in secret_patterns:
+                  if rx.search(txt):
+                      errors.append(f"Potential secret detected in {rel}")
+
+          if errors:
+              for e in errors:
+                  print(f"FAIL: {e}", file=sys.stderr)
+              sys.exit(1)
+          print("OK: Compose hardening and secret hygiene verified.")
+          PY

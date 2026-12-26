@@ -1,0 +1,21 @@
+title: "Adaptive Momentum & Preconditioning Dynamics on Ill-Conditioned Non-Convex Landscapes"
+domain: ml_cs_math
+max_iterations: 4
+wall_clock_budget_min: 45
+require_approval_for_gpu: true
+allow_openhands: false
+auto_literature_search: true
+use_gpu: false
+objective: >
+  Investigate the convergence rate, sensitivity to condition number kappa in [10, 1e4], and
+  stability boundaries of Heavy-Ball Momentum, Nesterov Accelerated Gradient (NAG), AdamW, and
+  Hessian-diagonal preconditioned gradient descent on strongly convex quadratics and
+  ill-conditioned Rosenbrock / logistic loss landscapes. Derive exact spectral-radius stability
+  bounds symbolically (SymPy), run multi-seed deterministic experiments with matched evaluation
+  budgets, verify theoretical vs empirical contraction rates independently across perturbed
+  condition numbers, and produce plots of optimality gap vs iteration and stability boundaries.
+parameters:
+  seeds: [42, 137, 2026]
+  condition_numbers: [10, 100, 1000, 10000]
+  max_steps: 2000
+  tolerance: 1.0e-8

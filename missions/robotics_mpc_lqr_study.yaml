@@ -1,0 +1,23 @@
+title: "Constrained Finite-Horizon MPC vs Infinite-Horizon LQR on Nonlinear Cart-Pole & Inverted Pendulum"
+domain: robotics_control
+max_iterations: 4
+wall_clock_budget_min: 45
+require_approval_for_gpu: true
+allow_openhands: false
+auto_literature_search: true
+use_gpu: false
+objective: >
+  Formulate and compare infinite-horizon Discrete Algebraic Riccati Equation (DARE) LQR against
+  receding-horizon constrained Model Predictive Control (MPC) under actuator force saturation
+  (|u| <= u_max) and external impulse disturbances for a nonlinear cart-pole inverted pendulum
+  system in strict SI units. Verify controllability rank, closed-loop discrete spectral radius
+  rho(A - B K) < 1, Lyapunov cost decrease along trajectories, and discretization error between
+  Euler and RK4 integration. Run an independent verification pass with perturbed plant mass
+  (+/- 15% model mismatch), finer RK4 step size, and adversarial initial angle perturbations to
+  quantify the exact region of attraction and settling-time tradeoffs.
+parameters:
+  seeds: [7, 42, 99]
+  dt_sec: 0.02
+  horizon_steps: 25
+  u_max_newtons: 15.0
+  mass_perturbation_pct: 0.15

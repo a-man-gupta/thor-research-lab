@@ -1,0 +1,160 @@
+# =============================================================================
+# Inference Stack for NVIDIA Jetson AGX Thor (128 GB Unified Memory, JP 7.1)
+# Default services: vllm-primary (127.0.0.1:8000), embed-rerank (127.0.0.1:8002)
+# Optional profiles:
+#   --profile specialist-vllm     -> vllm-specialist (127.0.0.1:8001)
+#   --profile specialist-llamacpp -> llama-cpp (127.0.0.1:8001)
+# Hardened: loopback-only (127.0.0.1), no-new-privileges, dropped caps where safe.
+# =============================================================================
+services:
+  vllm-primary:
+    image: ${PRIMARY_VLLM_IMAGE:-nvcr.io/nvidia/vllm:26.04-py3}
+    container_name: thor-vllm-primary
+    restart: unless-stopped
+    runtime: nvidia
+    ipc: host
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - HF_TOKEN=${HF_TOKEN:-}
+      - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN:-}
+      - VLLM_WORKER_MULTIPROC_METHOD=spawn
+    volumes:
+      - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/hf_cache:/root/.cache/huggingface
+      - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/models:/models:ro
+    # CUDA graphs intentionally enabled (do NOT pass --enforce-eager)
+    command:
+      - --model
+      - ${PRIMARY_MODEL:-nvidia/Qwen3.6-35B-A3B-NVFP4}
+      - --host
+      - 127.0.0.1
+      - --port
+      - "${VLLM_PRIMARY_PORT:-8000}"
+      - --kv-cache-dtype
+      - ${VLLM_PRIMARY_KV_CACHE_DTYPE:-fp8}
+      - --gpu-memory-utilization
+      - "${VLLM_PRIMARY_GPU_MEM_UTIL:-0.40}"
+      - --max-model-len
+      - "${VLLM_PRIMARY_MAX_MODEL_LEN:-65536}"
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - ${VLLM_PRIMARY_TOOL_CALL_PARSER:-qwen3_coder}
+      - --trust-remote-code
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${VLLM_PRIMARY_PORT:-8000}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  vllm-specialist:
+    profiles: ["specialist-vllm"]
+    image: ${SPECIALIST_VLLM_IMAGE:-nvcr.io/nvidia/vllm:26.04-py3}
+    container_name: thor-vllm-specialist
+    restart: "no"
+    runtime: nvidia
+    ipc: host
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - HF_TOKEN=${HF_TOKEN:-}
+      - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN:-}
+      - VLLM_WORKER_MULTIPROC_METHOD=spawn
+    volumes:
+      - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/hf_cache:/root/.cache/huggingface
+      - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/models:/models:ro
+    command:
+      - --model
+      - ${SPECIALIST_MODEL:-nvidia/OpenReasoning-Nemotron-32B}
+      - --host
+      - 127.0.0.1
+      - --port
+      - "${SPECIALIST_PORT:-8001}"
+      - --kv-cache-dtype
+      - fp8
+      - --gpu-memory-utilization
+      - "${VLLM_SPECIALIST_GPU_MEM_UTIL:-0.22}"
+      - --max-model-len
+      - "${VLLM_SPECIALIST_MAX_MODEL_LEN:-32768}"
+      - --trust-remote-code
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${SPECIALIST_PORT:-8001}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  llama-cpp:
+    profiles: ["specialist-llamacpp"]
+    image: ${LLAMACPP_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
+    container_name: thor-llamacpp-specialist
+    restart: "no"
+    runtime: nvidia
+    ipc: host
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+    volumes:
+      - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/models/gguf:/models:ro
+    command:
+      - -m
+      - /models/${SPECIALIST_GGUF_FILE:-OpenReasoning-Nemotron-32B-Q4_K_M.gguf}
+      - --host
+      - 127.0.0.1
+      - --port
+      - "${SPECIALIST_PORT:-8001}"
+      - -ngl
+      - "999"
+      - -c
+      - "${LLAMACPP_CTX_SIZE:-32768}"
+      - --flash-attn
+      - --metrics
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${SPECIALIST_PORT:-8001}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  embed-rerank:
+    build:
+      context: ./embed_service
+      dockerfile: Dockerfile
+    image: thor-lab-embed-rerank:cu130
+    container_name: thor-embed-rerank
+    restart: unless-stopped
+    runtime: nvidia
+    ipc: host
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:${EMBED_PORT:-8002}:8002"
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - HF_TOKEN=${HF_TOKEN:-}
+      - HF_HOME=/home/embedder/.cache/huggingface
+      - EMBED_MODEL=${EMBED_MODEL:-BAAI/bge-m3}
+      - RERANK_MODEL=${RERANK_MODEL:-BAAI/bge-reranker-v2-m3}
+      - EMBED_DEVICE=${EMBED_DEVICE:-cuda}
+      - EMBED_PORT=8002
+    volumes:
+      - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/hf_cache:/home/embedder/.cache/huggingface
+    mem_limit: 8g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8002/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s

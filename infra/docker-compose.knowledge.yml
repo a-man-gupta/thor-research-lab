@@ -1,0 +1,186 @@
+# =============================================================================
+# Knowledge Stores & Observability Stack for thor-research-lab (ARM64)
+# Services: postgres (pgvector), qdrant, neo4j, grobid, prometheus, grafana,
+#           thor-exporter (:9105)
+# Hardened: pinned versions, loopback-only (127.0.0.1), no-new-privileges,
+#           dropped capabilities, and zero hardcoded passwords.
+# Memory-pinned for 128 GB Jetson AGX Thor unified memory budget.
+# =============================================================================
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: thor-postgres
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-thorlab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/init_secrets.sh to generate POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-thorlab}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/postgres:/var/lib/postgresql/data
+    mem_limit: 2g
+    shm_size: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-thorlab} -d ${POSTGRES_DB:-thorlab}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    container_name: thor-qdrant
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    volumes:
+      - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/qdrant:/qdrant/storage
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && head -n 1 <&3 | grep -q 200'"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  neo4j:
+    image: neo4j:5.26.4-community
+    container_name: thor-neo4j
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    ports:
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?Run ./scripts/init_secrets.sh to generate NEO4J_PASSWORD}
+      NEO4J_server_memory_heap_initial__size: 512M
+      NEO4J_server_memory_heap_max__size: 1G
+      NEO4J_server_memory_pagecache_size: 512M
+    volumes:
+      - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/neo4j/data:/data
+      - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/neo4j/logs:/logs
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u ${NEO4J_USER:-neo4j} -p \"${NEO4J_PASSWORD:?}\" 'RETURN 1' >/dev/null 2>&1 || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 45s
+
+  grobid:
+    image: grobid/grobid:0.8.2-crf
+    container_name: thor-grobid
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8070:8070"
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8070/api/isalive || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 45s
+
+  thor-exporter:
+    build:
+      context: ./monitoring
+      dockerfile: Dockerfile
+    image: thor-lab-exporter:0.1.0
+    container_name: thor-exporter
+    restart: unless-stopped
+    network_mode: host
+    pid: host
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      EXPORTER_HOST: 127.0.0.1
+      EXPORTER_PORT: 9105
+      SCRAPE_INTERVAL_SEC: 5
+      ROUTER_STATUS_URL: http://127.0.0.1:${ROUTER_PORT:-8080}/router/status
+      HOST_PROC: /host/proc
+      HOST_SYS: /host/sys
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys/class/thermal:/host/sys/class/thermal:ro
+    mem_limit: 256m
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: thor-prometheus
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.listen-address=127.0.0.1:9090
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    mem_limit: 1g
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    container_name: thor-grafana
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_SERVER_HTTP_PORT: 3001
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-thoradmin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Run ./scripts/init_secrets.sh to generate GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana-provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana-dashboard.json:/var/lib/grafana/dashboards/thor-lab-overview.json:ro
+    depends_on:
+      - prometheus
+    mem_limit: 512m
+
+volumes:
+  prometheus_data:
+  grafana_data:

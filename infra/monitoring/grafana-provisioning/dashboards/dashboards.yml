@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: ThorResearchLab
+    orgId: 1
+    folder: Thor Research Lab
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

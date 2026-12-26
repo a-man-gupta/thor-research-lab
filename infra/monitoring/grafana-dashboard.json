@@ -1,0 +1,151 @@
+{
+  "uid": "thor-research-lab-overview",
+  "title": "Jetson AGX Thor — Autonomous Research Lab",
+  "tags": ["thor", "jetson", "research-lab", "vllm"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "gauge",
+      "title": "Unified Memory Used (GiB / 128 GiB)",
+      "gridPos": { "h": 7, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "thor_memory_used_gib",
+          "legendFormat": "Used GiB",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "gibibytes",
+          "min": 0,
+          "max": 128,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 80 },
+              { "color": "red", "value": 98 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Unified Memory Headroom (GiB)",
+      "gridPos": { "h": 7, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "thor_memory_available_gib",
+          "legendFormat": "Available GiB",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "gibibytes",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 24 },
+              { "color": "green", "value": 36 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Model Router & Specialist Status",
+      "gridPos": { "h": 7, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "thor_router_up", "legendFormat": "Router Up", "refId": "A" },
+        { "expr": "thor_router_primary_up", "legendFormat": "Primary Up", "refId": "B" },
+        { "expr": "thor_router_specialist_loaded", "legendFormat": "Specialist Loaded", "refId": "C" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "OFF", "color": "orange" }, "1": { "text": "ON", "color": "green" } } }
+          ]
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Active Research Loops & In-Flight Requests",
+      "gridPos": { "h": 7, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "thor_lab_active_loops", "legendFormat": "Active Loops", "refId": "A" },
+        { "expr": "thor_router_active_requests", "legendFormat": "Active Requests", "refId": "B" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Thor Unified Memory Timeline (GiB)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "thor_memory_used_gib", "legendFormat": "Used (GiB)", "refId": "A" },
+        { "expr": "thor_memory_available_gib", "legendFormat": "Available (GiB)", "refId": "B" }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "gibibytes", "min": 0, "max": 128 }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "GPU Utilization (%) & Power Draw (W)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "thor_gpu_utilization_percent", "legendFormat": "GPU Util (%)", "refId": "A" },
+        { "expr": "thor_gpu_power_watts", "legendFormat": "GPU Power (W)", "refId": "B" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Thermal Zones & GPU Temperature (°C)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "thor_gpu_temperature_celsius", "legendFormat": "GPU Temp", "refId": "A" },
+        { "expr": "thor_thermal_zone_celsius", "legendFormat": "{{zone}}", "refId": "B" }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "celsius" }
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Active Lab Loops & Router In-Flight Requests",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "expr": "thor_lab_active_loops", "legendFormat": "Active Research Loops", "refId": "A" },
+        { "expr": "thor_router_active_requests", "legendFormat": "Router Active Requests", "refId": "B" }
+      ]
+    }
+  ]
+}
