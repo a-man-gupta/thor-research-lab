@@ -2,7 +2,7 @@
 # Scientific & Robotics Execution Sandbox for Jetson AGX Thor (ARM64 / CUDA 13.0)
 # Build: docker build -f infra/sandbox.Dockerfile -t thor-lab-sandbox:cu130 .
 # =============================================================================
-FROM nvcr.io/nvidia/cuda:13.0.2-runtime-ubuntu24.04
+FROM nvcr.io/nvidia/cuda:13.5.1-runtime-ubuntu24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG INSTALL_OPTIONAL_ROBOTICS=0
