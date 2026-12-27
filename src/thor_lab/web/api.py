@@ -179,19 +179,52 @@ async def _fetch_router_status(settings: Settings) -> dict[str, Any]:
         return {"online": False, "url": url, "error": str(exc)}
 
 
+async def _fetch_openhands_status(settings: Settings) -> dict[str, Any]:
+    """Check local OpenHands server reachability with a quick 1s timeout."""
+    base = settings.openhands_url.rstrip("/")
+    last_error: str | None = None
+    last_status: int | None = None
+    try:
+        async with httpx.AsyncClient(timeout=1.0) as client:
+            for path in ("/api/options/config", "/"):
+                url = f"{base}{path}"
+                try:
+                    resp = await client.get(url)
+                    last_status = resp.status_code
+                    if resp.status_code < 500:
+                        return {
+                            "online": True,
+                            "url": base,
+                            "http_status": resp.status_code,
+                        }
+                except Exception as exc:
+                    last_error = str(exc)
+    except Exception as exc:
+        last_error = str(exc)
+
+    payload: dict[str, Any] = {"online": False, "url": base}
+    if last_status is not None:
+        payload["http_status"] = last_status
+    if last_error is not None:
+        payload["error"] = last_error
+    return payload
+
+
 async def collect_thor_telemetry(settings: Settings) -> dict[str, Any]:
-    """Collect unified RAM, GPU, nvpmodel, and Model Router telemetry for Jetson Thor."""
+    """Collect unified RAM, GPU, nvpmodel, Model Router, and OpenHands telemetry for Thor."""
     memory = _read_proc_meminfo(settings)
-    gpu, power_mode, router = await asyncio.gather(
+    gpu, power_mode, router, openhands = await asyncio.gather(
         asyncio.to_thread(_read_nvidia_smi),
         asyncio.to_thread(_read_nvpmodel),
         _fetch_router_status(settings),
+        _fetch_openhands_status(settings),
     )
     return {
         "memory": memory,
         "gpu": gpu,
         "nvpmodel": power_mode,
         "router": router,
+        "openhands": openhands,
     }
 
 
@@ -261,8 +294,14 @@ def create_web_app(
     settings: Settings | None = None,
     repo: LabRepository | None = None,
     daemon: AutonomousLoopDaemon | None = None,
+    run_missions_in_process: bool = False,
 ) -> FastAPI:
-    """Create the FastAPI Research Console application."""
+    """Create the FastAPI Research Console application.
+
+    When ``run_missions_in_process`` is ``False`` (the default for ``thor-lab web`` when an
+    external ``thor-lab daemon`` executes queued missions), mission run/approve endpoints only
+    transition missions to ``queued`` in PostgreSQL so only a single executor runs each mission.
+    """
     cfg = settings or get_settings()
     cfg.ensure_dirs()
     repository = repo or LabRepository(settings=cfg)
@@ -288,6 +327,7 @@ def create_web_app(
     app.state.repo = repository
     app.state.daemon = loop_daemon
     app.state.event_bus = event_bus
+    app.state.run_missions_in_process = run_missions_in_process
 
     # ------------------------------------------------------------------
     # Health & Hardware Telemetry
@@ -333,7 +373,10 @@ def create_web_app(
         )
         mission = loop_daemon.enqueue_mission(spec)
         if payload.run_now:
-            loop_daemon.start_mission_background(mission["id"])
+            if run_missions_in_process:
+                loop_daemon.start_mission_background(mission["id"])
+            else:
+                mission = repository.update_mission_status(mission["id"], "queued") or mission
         return {"mission": mission}
 
     @app.get("/api/missions/{mission_id}")
@@ -363,8 +406,10 @@ def create_web_app(
         if mission is None:
             raise HTTPException(status_code=404, detail=f"Mission {mission_id!r} not found.")
         repository.update_mission_status(mission_id, "queued")
-        loop_daemon.start_mission_background(mission_id)
-        return {"mission_id": mission_id, "status": "running"}
+        if run_missions_in_process:
+            loop_daemon.start_mission_background(mission_id)
+            return {"mission_id": mission_id, "status": "running"}
+        return {"mission_id": mission_id, "status": "queued"}
 
     @app.post("/api/missions/{mission_id}/pause")
     async def api_pause_mission(mission_id: str) -> dict[str, Any]:
@@ -426,8 +471,11 @@ def create_web_app(
         )
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Approval {approval_id!r} not found.")
-        if payload.decision == "approved" and payload.auto_resume:
-            loop_daemon.start_mission_background(updated["mission_id"])
+        if payload.decision == "approved":
+            if run_missions_in_process and payload.auto_resume:
+                loop_daemon.start_mission_background(updated["mission_id"])
+            else:
+                repository.update_mission_status(updated["mission_id"], "queued")
         return {"approval": updated}
 
     # ------------------------------------------------------------------

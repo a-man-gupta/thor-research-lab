@@ -114,6 +114,25 @@ class SwapRequest(BaseModel):
     spec: BackendSpec | None = None
 
 
+def _format_upstream_error(
+    spec: BackendSpec,
+    exc: httpx.HTTPError,
+    *,
+    fallback: bool = False,
+) -> str:
+    """Return a clear, operator-friendly error message for upstream failures."""
+    if spec.name == "primary" and isinstance(exc, httpx.ConnectError):
+        prefix = "Primary fallback failed: " if fallback else ""
+        return (
+            f"{prefix}Primary inference server at {spec.base_url} is not ready yet "
+            f"(still downloading weights or starting up) — check `docker logs thor-vllm-primary` "
+            f"({exc})"
+        )
+    if fallback:
+        return f"Primary fallback failed for {spec.base_url}: {exc}"
+    return f"Upstream backend '{spec.name}' at {spec.base_url} failed: {exc}"
+
+
 def _default_backend_specs(settings: Settings) -> dict[str, BackendSpec]:
     """Build default backend specs derived from shared Settings."""
     return {
@@ -425,7 +444,6 @@ def create_router_app(
 
         if stream:
             upstream_payload = {**payload, "model": target_spec.model_id}
-            url = f"{target_spec.base_url}/v1/chat/completions"
 
             async def _open_stream(spec: BackendSpec, body: dict[str, Any]) -> httpx.Response:
                 req = client.build_request(
@@ -468,7 +486,9 @@ def create_router_app(
                         ).observe(time.monotonic() - start)
                         raise HTTPException(
                             status_code=502,
-                            detail=f"Primary fallback failed: {fallback_exc}",
+                            detail=_format_upstream_error(
+                                active_spec, fallback_exc, fallback=True
+                            ),
                         ) from fallback_exc
                 else:
                     ROUTER_REQUESTS_TOTAL.labels(
@@ -482,7 +502,7 @@ def create_router_app(
                     ).observe(time.monotonic() - start)
                     raise HTTPException(
                         status_code=502,
-                        detail=f"Upstream error for {url}: {exc}",
+                        detail=_format_upstream_error(active_spec, exc),
                     ) from exc
 
             assert upstream_resp is not None
@@ -554,7 +574,7 @@ def create_router_app(
                     ).observe(time.monotonic() - start)
                     raise HTTPException(
                         status_code=502,
-                        detail=f"Primary fallback failed: {fallback_exc}",
+                        detail=_format_upstream_error(active_spec, fallback_exc, fallback=True),
                     ) from fallback_exc
             else:
                 ROUTER_REQUESTS_TOTAL.labels(
@@ -568,7 +588,7 @@ def create_router_app(
                 )
                 raise HTTPException(
                     status_code=502,
-                    detail=f"Upstream backend '{active_spec.name}' failed: {exc}",
+                    detail=_format_upstream_error(active_spec, exc),
                 ) from exc
 
         elapsed = time.monotonic() - start
@@ -617,9 +637,14 @@ def create_router_app(
             ROUTER_LATENCY_SECONDS.labels(role=endpoint_path, backend="embed").observe(
                 time.monotonic() - start
             )
-            raise HTTPException(
-                status_code=502, detail=f"Embed/rerank backend failed: {exc}"
-            ) from exc
+            if isinstance(exc, httpx.ConnectError):
+                detail = (
+                    f"Embed/rerank service at {cfg.embed_url.rstrip('/')} is not ready yet "
+                    f"— check `docker logs thor-embed-rerank` ({exc})"
+                )
+            else:
+                detail = f"Embed/rerank backend failed: {exc}"
+            raise HTTPException(status_code=502, detail=detail) from exc
 
         ROUTER_REQUESTS_TOTAL.labels(
             role=endpoint_path,

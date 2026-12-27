@@ -177,7 +177,7 @@ class AutonomousLoopDaemon:
         ingestion: Any | None = None,
         checkpointer: Any | None = None,
         event_bus: MissionEventBus | None = None,
-        poll_interval_sec: float = 3.0,
+        poll_interval_sec: float = 1.5,
     ) -> None:
         self.settings = settings or get_settings()
         self.settings.ensure_dirs()
@@ -260,11 +260,52 @@ class AutonomousLoopDaemon:
             self.repo.update_mission_status(mission_id, "paused")
         return updated
 
-    async def run_single_mission(self, mission_id: str) -> dict[str, Any]:
-        """Execute a single mission end-to-end (or until human approval / budget stop)."""
+    def claim_mission_for_run(self, mission_id: str) -> dict[str, Any] | None:
+        """Atomically claim a mission for execution if not already running in DB.
+
+        Returns the claimed mission dict when this executor acquires the lock, or
+        ``None`` if another executor (e.g. external daemon) already marked it ``running``.
+        Raises ``KeyError`` if the mission does not exist.
+        """
+        session_factory = getattr(self.repo, "session_factory", None)
+        if session_factory is not None:
+            from sqlalchemy import update
+
+            from thor_lab.db.models import ResearchMission, utcnow
+
+            with session_factory() as session:
+                existing = session.get(ResearchMission, mission_id)
+                if existing is None:
+                    raise KeyError(f"Mission {mission_id!r} not found.")
+                stmt = (
+                    update(ResearchMission)
+                    .where(
+                        ResearchMission.id == mission_id,
+                        ResearchMission.status != "running",
+                    )
+                    .values(status="running", updated_at=utcnow())
+                )
+                result = session.execute(stmt)
+                session.commit()
+                if (result.rowcount or 0) == 0:
+                    return None
+                session.expire_all()
+                claimed = session.get(ResearchMission, mission_id)
+                return claimed.to_dict() if claimed is not None else None
+
         mission = self.repo.get_mission(mission_id)
         if mission is None:
             raise KeyError(f"Mission {mission_id!r} not found.")
+        if mission.get("status") == "running":
+            return None
+        return self.repo.update_mission_status(mission_id, "running") or mission
+
+    async def run_single_mission(self, mission_id: str) -> dict[str, Any]:
+        """Execute a single mission end-to-end (or until human approval / budget stop)."""
+        mission = self.claim_mission_for_run(mission_id)
+        if mission is None:
+            logger.info("Mission %s is already running in another executor; skipping.", mission_id)
+            return {"mission_id": mission_id, "status": "running", "skipped": True}
 
         self._paused_missions.discard(mission_id)
         config = dict(mission.get("config_json") or {})
@@ -289,18 +330,51 @@ class AutonomousLoopDaemon:
             event_callback=_on_event,
         )
 
-        initial_state = make_initial_state(
-            mission_id=mission_id,
-            title=mission["title"],
-            objective=mission["objective"],
-            domain=mission.get("domain", "ml_cs_math"),
-            max_iterations=int(mission.get("max_iterations", 5)),
-            config=config,
+        initial_state: dict[str, Any] = dict(
+            make_initial_state(
+                mission_id=mission_id,
+                title=mission["title"],
+                objective=mission["objective"],
+                domain=mission.get("domain", "ml_cs_math"),
+                max_iterations=int(mission.get("max_iterations", 5)),
+                config=config,
+            )
         )
-        # Preserve current iteration when resuming from an approval gate
+        # Preserve current iteration & hydrate pre-gate state when resuming from an approval gate
         current_iter = int(mission.get("current_iteration") or 0)
         if current_iter >= 1:
             initial_state["iteration"] = current_iter
+            existing_approvals = self.repo.list_approvals(mission_id=mission_id)
+            approved_req = next(
+                (
+                    a
+                    for a in existing_approvals
+                    if int(a.get("iteration", -1)) == current_iter
+                    and a.get("decision") == "approved"
+                    and isinstance((a.get("payload_json") or {}).get("resume_state"), dict)
+                ),
+                None,
+            )
+            if approved_req is not None:
+                payload = approved_req.get("payload_json") or {}
+                resume_state = dict(payload.get("resume_state") or {})
+                for key in (
+                    "iteration",
+                    "hypotheses",
+                    "current_plan",
+                    "literature_context",
+                    "failed_history",
+                    "math_formulation",
+                    "critiques",
+                    "experiment_results",
+                    "verification_results",
+                    "use_gpu",
+                    "use_openhands",
+                ):
+                    if key in resume_state:
+                        initial_state[key] = resume_state[key]
+                initial_state["pending_approval"] = approved_req
+                initial_state["resume_at_approval"] = True
 
         thread_config = {"configurable": {"thread_id": f"mission-{mission_id}"}}
 

@@ -353,6 +353,33 @@ def test_specialist_manager_idle_ttl_expiry(tmp_path: Path) -> None:
     assert manager.active_specialist is None
 
 
+def test_router_primary_unreachable_returns_actionable_502(tmp_path: Path) -> None:
+    mem_ok = _write_meminfo(tmp_path / "mem_ok", total_gib=128.0, available_gib=96.0)
+    settings = _make_settings(tmp_path)
+    guard = MemoryGuard.from_settings(settings, meminfo_path=mem_ok)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("All connection attempts failed", request=request)
+
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_router_app(
+        settings,
+        memory_guard=guard,
+        http_client=async_client,
+        reaper_interval_sec=3600.0,
+    )
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/chat/completions",
+            json={"model": "lab/principal", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 502
+        detail = resp.json()["detail"]
+        assert "Primary inference server at http://127.0.0.1:8000 is not ready yet" in detail
+        assert "thor-vllm-primary" in detail
+
+
 # ---------------------------------------------------------------------------
 # 3. SandboxRunner & Templates tests
 # ---------------------------------------------------------------------------
@@ -496,6 +523,12 @@ def test_sandbox_docker_command_security_hardening(tmp_path: Path) -> None:
     assert "--cap-drop=ALL" in cmd_gpu
     assert "--security-opt=no-new-privileges:true" in cmd_gpu
     assert "--runtime=nvidia" in cmd_gpu
+    assert "HOME=/tmp" in cmd_gpu
+    import os
+
+    if hasattr(os, "getuid") and os.getuid() != 0:
+        assert "--user" in cmd_gpu
+        assert cmd_gpu[cmd_gpu.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}"
 
 
 def test_sandbox_templates_compile_cleanly() -> None:

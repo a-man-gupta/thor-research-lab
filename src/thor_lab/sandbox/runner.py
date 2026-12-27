@@ -179,6 +179,8 @@ class SandboxRunner:
             "--tmpfs",
             tmpfs_spec,
             "-e",
+            "HOME=/tmp",
+            "-e",
             f"PYTHONHASHSEED={seed}",
             "-e",
             f"THOR_SEED={seed}",
@@ -191,6 +193,10 @@ class SandboxRunner:
             "-w",
             "/work",
         ]
+        if hasattr(os, "getuid") and hasattr(os, "getgid"):
+            uid, gid = os.getuid(), os.getgid()
+            if uid != 0:
+                cmd.extend(["--user", f"{uid}:{gid}"])
         if use_gpu:
             cmd.append("--runtime=nvidia")
         cmd.extend([self.settings.sandbox_image, "python3", "_harness.py"])

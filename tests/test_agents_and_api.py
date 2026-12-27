@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,11 @@ from thor_lab.agents.epistemic import (
     render_epistemic_report,
     validate_claim_promotion,
 )
-from thor_lab.agents.graph import MockLLMClient
+from thor_lab.agents.graph import (
+    MockLLMClient,
+    _extract_json_block,
+    _extract_python_code,
+)
 from thor_lab.agents.loop_daemon import AutonomousLoopDaemon, MissionSpec
 from thor_lab.agents.prompts import (
     ROLE_CODER,
@@ -615,3 +620,353 @@ def test_fastapi_endpoints_missions_approvals_claims_and_artifacts(tmp_path: Pat
     pause_resp = client.post(f"/api/missions/{mission_id}/pause")
     assert pause_resp.status_code == 200
     assert pause_resp.json()["mission"]["status"] == "paused"
+
+
+# ======================================================================
+# 6. Hardened Extraction, Self-Repair, Resume & Concurrency Tests
+# ======================================================================
+def test_extract_python_code_strips_thinking_dedents_and_picks_complete_script() -> None:
+    qwen_output = (
+        "<think>\n"
+        "Let me sketch an early broken draft:\n"
+        "```python\n"
+        "import os\n"
+        "def broken(:\n"
+        "```\n"
+        "</think>\n"
+        "Here is the structure:\n"
+        "1. Required imports:\n"
+        "    ```python\n"
+        "    import os\n"
+        "    import sys\n"
+        "    import json\n"
+        "    import math\n"
+        "    import time\n"
+        "    import random\n"
+        "    import pathlib\n"
+        "    import itertools\n"
+        "    import functools\n"
+        "    import statistics\n"
+        "    import collections\n"
+        "    import dataclasses\n"
+        "    import typing\n"
+        "    import hashlib\n"
+        "    ```\n"
+        "2. Full runnable experiment script:\n"
+        "    ```python\n"
+        "    import json\n"
+        "    import math\n"
+        "    import os\n"
+        "\n"
+        "    def run_lqr_check():\n"
+        "        os.makedirs('artifacts', exist_ok=True)\n"
+        "        x = 1.0\n"
+        "        gain = 0.45\n"
+        "        history = []\n"
+        "        for step in range(25):\n"
+        "            u = -gain * x\n"
+        "            x = 0.9 * x + 0.5 * u\n"
+        "            history.append(x)\n"
+        "        final_abs = abs(history[-1])\n"
+        "        assert math.isfinite(final_abs)\n"
+        "        metrics = {'final_abs': final_abs, 'steps': len(history)}\n"
+        "        with open('metrics.json', 'w', encoding='utf-8') as f:\n"
+        "            json.dump(metrics, f)\n"
+        "        return metrics\n"
+        "\n"
+        "    if __name__ == '__main__':\n"
+        "        print(run_lqr_check())\n"
+        "    ```\n"
+    )
+    extracted = _extract_python_code(qwen_output)
+    assert "def run_lqr_check():" in extracted
+    assert "def broken(" not in extracted
+    assert not extracted.startswith(" ")
+    # Must parse cleanly with zero leading block indentation
+    ast.parse(extracted)
+
+
+def test_extract_json_block_skips_thinking_and_prompt_placeholders() -> None:
+    response = (
+        "<think>\n"
+        'Draft JSON: {"hypotheses": ["H0: draft"], "plan": "draft"}\n'
+        "</think>\n"
+        "Recall the requested schema:\n"
+        "```json\n"
+        "{\n"
+        '  "hypotheses": ["H1: ...", "H2: ..."],\n'
+        '  "plan": "Concrete experiment plan for this iteration...",\n'
+        '  "use_gpu": false,\n'
+        '  "use_openhands": false\n'
+        "}\n"
+        "```\n"
+        "Now my actual plan:\n"
+        "```json\n"
+        "{\n"
+        '  "hypotheses": [\n'
+        '    "H1: DARE-based LQR stabilizes cart-pole with spectral radius < 0.95."\n'
+        "  ],\n"
+        '  "plan": "Discretize cart-pole via cont2discrete and solve DARE with SciPy.",\n'
+        '  "use_gpu": false,\n'
+        '  "use_openhands": false\n'
+        "}\n"
+        "```\n"
+    )
+    parsed = _extract_json_block(response)
+    assert parsed is not None
+    assert parsed["hypotheses"] == [
+        "H1: DARE-based LQR stabilizes cart-pole with spectral radius < 0.95."
+    ]
+    assert "cont2discrete" in parsed["plan"]
+
+
+@pytest.mark.asyncio
+async def test_coding_experiment_agent_one_shot_self_repair(tmp_path: Path) -> None:
+    settings = _make_test_settings(tmp_path)
+    repo = LabRepository(settings=settings)
+    sandbox = SandboxRunner(settings)
+
+    coder_prompts: list[str] = []
+
+    def repair_llm(role: str, system_prompt: str, user_prompt: str, call_idx: int) -> str:
+        if role == ROLE_PRINCIPAL and "Epistemic Auditor" in system_prompt:
+            return json.dumps(
+                {
+                    "claims": [
+                        {
+                            "statement": "Self-repaired experiment succeeded in iteration 1.",
+                            "status": "computational_result",
+                            "confidence": 0.92,
+                            "provenance": ["repaired-run"],
+                            "verified": True,
+                        }
+                    ]
+                }
+            )
+        if role == ROLE_PRINCIPAL:
+            return json.dumps(
+                {
+                    "hypotheses": ["H1: Baseline control converges."],
+                    "plan": "Run discrete control baseline.",
+                    "use_gpu": False,
+                    "use_openhands": False,
+                }
+            )
+        if role == ROLE_MATH:
+            return "Discrete scalar system x_{k+1} = 0.5 x_k is Schur stable."
+        if role == ROLE_CODER:
+            coder_prompts.append(user_prompt)
+            if call_idx == 1:
+                # Broken script with a NameError typo -> triggers 1-shot runtime self-repair
+                return (
+                    "```python\n"
+                    "import json\n"
+                    "res = verify_jepra_control_baseline()\n"
+                    "with open('metrics.json', 'w') as f:\n"
+                    "    json.dump({'value': res}, f)\n"
+                    "```\n"
+                )
+            # Repaired script on retry
+            return (
+                "```python\n"
+                "import json\n"
+                "def verify_jepa_control_baseline():\n"
+                "    return 0.125\n"
+                "res = verify_jepa_control_baseline()\n"
+                "with open('metrics.json', 'w') as f:\n"
+                "    json.dump({'value': res}, f)\n"
+                "```\n"
+            )
+        if role == ROLE_REVIEWER:
+            return json.dumps({"critical_flaws": [], "needs_revision": False})
+        if role == ROLE_VERIFIER:
+            return (
+                "```python\n"
+                "import json\n"
+                "with open('metrics.json', 'w') as f:\n"
+                "    json.dump({'verified': True}, f)\n"
+                "```\n"
+            )
+        return "{}"
+
+    daemon = AutonomousLoopDaemon(
+        settings=settings,
+        repo=repo,
+        retriever=_StubRetriever(),
+        sandbox=sandbox,
+        llm_client=MockLLMClient(handler=repair_llm),
+    )
+    mission = daemon.enqueue_mission(
+        MissionSpec(
+            title="Self-Repair Typo Test",
+            objective="Ensure coding_experiment_agent repairs NameError in 1 shot.",
+            domain="robotics_control",
+            max_iterations=2,
+            auto_literature_search=False,
+        )
+    )
+
+    final_state = await daemon.run_single_mission(mission["id"])
+
+    # Completed in iteration 1 after automatic 1-shot self-repair!
+    assert final_state["iteration"] == 1
+    assert len(coder_prompts) == 2
+    assert "NameError" in coder_prompts[1]
+    assert "verify_jepra_control_baseline" in coder_prompts[1]
+    assert final_state["experiment_results"][-1]["success"] is True
+    assert final_state["experiment_results"][-1]["metrics"]["value"] == pytest.approx(0.125)
+    # Both attempt 1 (failed) and attempt 2 (repaired) + verifier persisted in DB
+    all_exps = repo.list_experiments(mission_id=mission["id"])
+    assert len(all_exps) == 3
+    assert any(not e["success"] for e in all_exps)
+    assert any(e["success"] and e["metrics_json"].get("value") == 0.125 for e in all_exps)
+
+
+@pytest.mark.asyncio
+async def test_approval_gate_resume_skips_steps_one_to_three(tmp_path: Path) -> None:
+    settings = _make_test_settings(tmp_path)
+    repo = LabRepository(settings=settings)
+    sandbox = SandboxRunner(settings)
+
+    seen_coder_prompts: list[str] = []
+
+    def tracking_llm(role: str, system_prompt: str, user_prompt: str, call_idx: int) -> str:
+        if role == ROLE_PRINCIPAL and "Epistemic Auditor" in system_prompt:
+            return json.dumps(
+                {
+                    "claims": [
+                        {
+                            "statement": "Resumed run bypassed steps 1-3 cleanly.",
+                            "status": "computational_result",
+                            "confidence": 0.95,
+                            "provenance": ["resumed-run"],
+                            "verified": True,
+                        }
+                    ]
+                }
+            )
+        if role == ROLE_PRINCIPAL:
+            return json.dumps(
+                {
+                    "hypotheses": ["H1: Resumed state preserves plan and math formulation."],
+                    "plan": "UNIQUE_PRE_GATE_PLAN_TOKEN_42",
+                    "use_gpu": True,
+                    "use_openhands": False,
+                }
+            )
+        if role == ROLE_MATH:
+            return "UNIQUE_MATH_FORMULATION_TOKEN_99"
+        if role == ROLE_CODER:
+            seen_coder_prompts.append(user_prompt)
+            return (
+                "```python\n"
+                "import json\n"
+                "with open('metrics.json', 'w') as f:\n"
+                "    json.dump({'ok': True}, f)\n"
+                "```\n"
+            )
+        if role == ROLE_REVIEWER:
+            return json.dumps({"critical_flaws": [], "needs_revision": False})
+        if role == ROLE_VERIFIER:
+            return (
+                "```python\n"
+                "import json\n"
+                "with open('metrics.json', 'w') as f:\n"
+                "    json.dump({'verified': True}, f)\n"
+                "```\n"
+            )
+        return "{}"
+
+    llm = MockLLMClient(handler=tracking_llm)
+    daemon = AutonomousLoopDaemon(
+        settings=settings,
+        repo=repo,
+        retriever=_StubRetriever(),
+        sandbox=sandbox,
+        llm_client=llm,
+    )
+    mission = daemon.enqueue_mission(
+        MissionSpec(
+            title="Approval Resume Skip Test",
+            objective="Verify resuming after approval skips steps 1-3.",
+            domain="robotics_control",
+            max_iterations=2,
+            use_gpu=True,
+            require_approval_for_gpu=True,
+            auto_literature_search=False,
+        )
+    )
+
+    paused_state = await daemon.run_single_mission(mission["id"])
+    assert paused_state["approved"] is False
+    approval = paused_state["pending_approval"]
+    assert approval is not None
+    assert "resume_state" in (approval.get("payload_json") or {})
+
+    pre_resume_nodes = [it["node_name"] for it in repo.list_iterations(mission["id"])]
+    assert pre_resume_nodes == [
+        "principal_researcher",
+        "literature_scout",
+        "math_control_specialist",
+        "approval_gate",
+    ]
+
+    daemon.decide_approval(approval["id"], decision="approved", reviewer_note="Proceed")
+    completed_state = await daemon.run_single_mission(mission["id"])
+    assert completed_state["approved"] is True
+    assert repo.get_mission(mission["id"])["status"] == "completed"
+
+    # Steps 1-3 MUST NOT have re-run after approval!
+    all_nodes = [it["node_name"] for it in repo.list_iterations(mission["id"])]
+    assert all_nodes.count("principal_researcher") == 1
+    assert all_nodes.count("literature_scout") == 1
+    assert all_nodes.count("math_control_specialist") == 1
+    # Immediately after the paused approval_gate, resume jumped straight to approval_gate -> coder
+    assert all_nodes[4:6] == ["approval_gate", "coding_experiment_agent"]
+    # Hydrated pre-gate plan and math formulation were preserved for coding_experiment_agent
+    assert len(seen_coder_prompts) == 1
+    assert "UNIQUE_PRE_GATE_PLAN_TOKEN_42" in seen_coder_prompts[0]
+    assert "UNIQUE_MATH_FORMULATION_TOKEN_99" in seen_coder_prompts[0]
+
+
+def test_post_missions_persists_allow_openhands_and_single_executor_claim(tmp_path: Path) -> None:
+    settings = _make_test_settings(tmp_path)
+    repo = LabRepository(settings=settings)
+    daemon = AutonomousLoopDaemon(settings=settings, repo=repo)
+    app = create_web_app(settings=settings, repo=repo, daemon=daemon)
+    client = TestClient(app)
+
+    # Telemetry exposes OpenHands reachability
+    telemetry = client.get("/api/telemetry")
+    assert telemetry.status_code == 200
+    assert "openhands" in telemetry.json()
+    assert isinstance(telemetry.json()["openhands"]["online"], bool)
+
+    # POST /api/missions persists allow_openhands=True and stays queued (no web-vs-daemon race)
+    resp = client.post(
+        "/api/missions",
+        json={
+            "title": "OpenHands Repo Mission",
+            "objective": "Refactor controller module with unit tests.",
+            "domain": "robotics_control",
+            "max_iterations": 2,
+            "allow_openhands": True,
+            "run_now": True,
+        },
+    )
+    assert resp.status_code == 201
+    mission = resp.json()["mission"]
+    assert mission["config_json"]["allow_openhands"] is True
+    assert mission["status"] == "queued"
+
+    # Explicit POST /api/missions/{id}/run leaves status queued when run_missions_in_process=False
+    run_resp = client.post(f"/api/missions/{mission['id']}/run")
+    assert run_resp.status_code == 200
+    assert run_resp.json()["status"] == "queued"
+
+    # Atomic DB claim succeeds once and rejects concurrent second executor
+    first_claim = daemon.claim_mission_for_run(mission["id"])
+    assert first_claim is not None
+    assert first_claim["status"] == "running"
+    second_claim = daemon.claim_mission_for_run(mission["id"])
+    assert second_claim is None

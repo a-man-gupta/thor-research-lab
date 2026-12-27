@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
 import inspect
 import json
 import logging
 import re
+import textwrap
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,7 +66,7 @@ class RouterLLMClient:
         router_url: str = "http://127.0.0.1:8080/v1",
         *,
         api_key: str = "thor-local",
-        timeout_sec: float = 180.0,
+        timeout_sec: float = 300.0,
     ) -> None:
         self.router_url = router_url.rstrip("/")
         self.api_key = api_key
@@ -93,8 +95,22 @@ class RouterLLMClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+        timeout = httpx.Timeout(connect=10.0, read=self.timeout_sec, write=60.0, pool=10.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code >= 400:
+                detail = ""
+                try:
+                    err_body = resp.json()
+                    if isinstance(err_body, dict) and err_body.get("detail"):
+                        detail = str(err_body["detail"])
+                except ValueError:
+                    detail = resp.text.strip()[:300]
+                if detail:
+                    raise RuntimeError(
+                        f"Router returned HTTP {resp.status_code} for {url} "
+                        f"(model={role}): {detail}"
+                    )
             resp.raise_for_status()
             data = resp.json()
         choices = data.get("choices") or []
@@ -149,38 +165,200 @@ class MockLLMClient:
         return "{}"
 
 
-def _extract_json_block(text: str) -> dict[str, Any] | None:
-    """Extract the first JSON object from a fenced markdown block or raw text."""
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_FENCED_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_-]*)\s*\n(.*?)```", flags=re.DOTALL)
+_REPAIRABLE_RUNTIME_ERROR_RE = re.compile(
+    r"\b("
+    r"SyntaxError|IndentationError|TabError|"
+    r"NameError|TypeError|ValueError|ImportError|ModuleNotFoundError|AttributeError"
+    r")\b"
+)
+_PYTHON_FENCE_TAGS = frozenset({"python", "py", "python3"})
+
+
+class _GraphResearchState(ResearchState, total=False):
+    """Internal ResearchState extension supporting direct approval-gate resume."""
+
+    resume_at_approval: bool
+
+
+def _strip_thinking(text: str) -> str:
+    """Remove model `<think>...</think>` reasoning blocks before parsing output."""
     if not text:
+        return ""
+    return _THINK_BLOCK_RE.sub("", text)
+
+
+def _is_placeholder_json(obj: dict[str, Any]) -> bool:
+    """Detect echoed prompt-template JSON blocks containing placeholder ellipses."""
+    hyps = obj.get("hypotheses")
+    if isinstance(hyps, list) and hyps:
+        if all(
+            isinstance(h, str)
+            and (
+                h.strip() == "..."
+                or h.strip().endswith("...")
+                or bool(re.fullmatch(r"H\d+:\s*\.{2,}", h.strip()))
+            )
+            for h in hyps
+        ):
+            return True
+    plan = obj.get("plan")
+    if isinstance(plan, str) and plan.strip() == "Concrete experiment plan for this iteration...":
+        return True
+    flaws = obj.get("critical_flaws")
+    if isinstance(flaws, list) and flaws and all(
+        isinstance(f, str) and f.strip() == "..." for f in flaws
+    ):
+        return True
+    claims = obj.get("claims")
+    if isinstance(claims, list) and claims and all(
+        isinstance(c, dict) and str(c.get("statement") or "").strip() == "..."
+        for c in claims
+    ):
+        return True
+    return False
+
+
+def _extract_balanced_json_spans(text: str) -> list[tuple[int, int]]:
+    """Return balanced `{...}` spans (start, end_inclusive) ordered from last to first."""
+    spans: list[tuple[int, int]] = []
+    stack: list[int] = []
+    in_string = False
+    escape = False
+
+    for idx, ch in enumerate(text):
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            stack.append(idx)
+        elif ch == "}" and stack:
+            start = stack.pop()
+            spans.append((start, idx))
+
+    # Visit latest-ending (and outermost before inner) objects first
+    spans.sort(key=lambda pair: (pair[1], pair[1] - pair[0]), reverse=True)
+    return spans
+
+
+def _extract_json_block(text: str) -> dict[str, Any] | None:
+    """Extract the final non-placeholder JSON object from a response, stripping thinking traces."""
+    cleaned = _strip_thinking(text)
+    if not cleaned.strip():
         return None
-    fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
-    for candidate in fenced:
+
+    placeholder_fallback: dict[str, Any] | None = None
+
+    # 1. Try fenced blocks from last to first
+    fenced_blocks = _FENCED_BLOCK_RE.findall(cleaned)
+    for tag, body in reversed(fenced_blocks):
+        tag_lower = tag.strip().lower()
+        if tag_lower not in ("", "json"):
+            continue
+        candidate = textwrap.dedent(body).strip()
+        if not candidate.startswith("{"):
+            continue
         try:
             parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
-                return parsed
         except json.JSONDecodeError:
             continue
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
+        if isinstance(parsed, dict):
+            if _is_placeholder_json(parsed):
+                if placeholder_fallback is None:
+                    placeholder_fallback = parsed
+                continue
+            return parsed
+
+    # 2. Try balanced `{...}` candidates from last to first
+    for start, end in _extract_balanced_json_spans(cleaned):
         try:
-            parsed = json.loads(text[start : end + 1])
-            if isinstance(parsed, dict):
-                return parsed
+            parsed = json.loads(cleaned[start : end + 1])
         except json.JSONDecodeError:
-            pass
-    return None
+            continue
+        if isinstance(parsed, dict):
+            if _is_placeholder_json(parsed):
+                if placeholder_fallback is None:
+                    placeholder_fallback = parsed
+                continue
+            return parsed
+
+    return placeholder_fallback
+
+
+def _is_valid_python(code: str) -> bool:
+    """Return True iff `code` parses cleanly with Python's AST."""
+    if not code.strip():
+        return False
+    try:
+        ast.parse(code)
+        return True
+    except SyntaxError:
+        return False
 
 
 def _extract_python_code(text: str) -> str:
-    """Extract executable Python source from a fenced markdown block or raw response."""
-    if not text:
+    """Extract executable Python source from fenced blocks, stripping thinking & dedenting."""
+    cleaned = _strip_thinking(text)
+    if not cleaned.strip():
         return ""
-    matches = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
-    if matches:
-        return matches[0].strip() + "\n"
-    return text.strip() + "\n"
+
+    raw_blocks = _FENCED_BLOCK_RE.findall(cleaned)
+    py_candidates: list[tuple[int, str, bool]] = []
+    untagged_candidates: list[tuple[int, str, bool]] = []
+
+    for idx, (tag, body) in enumerate(raw_blocks):
+        tag_lower = tag.strip().lower()
+        dedented = textwrap.dedent(body).strip()
+        if not dedented:
+            continue
+        if tag_lower in _PYTHON_FENCE_TAGS:
+            py_candidates.append((idx, dedented, _is_valid_python(dedented)))
+        elif tag_lower == "":
+            untagged_candidates.append((idx, dedented, _is_valid_python(dedented)))
+
+    def _select_best(candidates: list[tuple[int, str, bool]]) -> str | None:
+        valid = [c for c in candidates if c[2]]
+        if valid:
+            # Prefer largest syntactically valid script (breaks ties in favor of latest block)
+            best = max(valid, key=lambda c: (len(c[1].splitlines()), len(c[1]), c[0]))
+            return best[1]
+        return None
+
+    best_py = _select_best(py_candidates)
+    if best_py is not None:
+        return best_py + "\n"
+
+    best_untagged = _select_best(untagged_candidates)
+    if best_untagged is not None:
+        return best_untagged + "\n"
+
+    # Fall back to best/largest unparsed explicit Python block so 1-shot syntax repair can fix it
+    if py_candidates:
+        best_raw = max(py_candidates, key=lambda c: (len(c[1].splitlines()), len(c[1]), c[0]))
+        return best_raw[1] + "\n"
+    if untagged_candidates:
+        best_raw = max(
+            untagged_candidates, key=lambda c: (len(c[1].splitlines()), len(c[1]), c[0])
+        )
+        return best_raw[1] + "\n"
+
+    return textwrap.dedent(cleaned).strip() + "\n"
+
+
+def _detect_repairable_runtime_error(stderr: str) -> str | None:
+    """Return error class name if stderr shows a repairable Python syntax/runtime typo."""
+    if not stderr:
+        return None
+    match = _REPAIRABLE_RUNTIME_ERROR_RE.search(stderr)
+    return match.group(1) if match else None
 
 
 def _utc_iso() -> str:
@@ -378,6 +556,161 @@ def build_research_graph(
             entry.update(extra)
         trace.append(entry)
         return trace
+
+    async def _maybe_repair_syntax(
+        code: str,
+        *,
+        mission_id: str,
+        iteration: int,
+        domain: str,
+        node_name: str,
+        role_alias: str,
+    ) -> str:
+        """If generated Python code fails `ast.parse`, run 1-shot syntax self-repair."""
+        try:
+            ast.parse(code)
+            return code
+        except SyntaxError as exc:
+            err_detail = f"{type(exc).__name__}: {exc.msg} at line {exc.lineno}, col {exc.offset}"
+            if exc.text:
+                err_detail += f"\nOffending line: {exc.text.rstrip()}"
+            repair_prompt = (
+                "The Python script you generated has a syntax error before execution:\n"
+                f"{err_detail}\n\n"
+                f"Original script:\n```python\n{code[:6000]}\n```\n\n"
+                "Fix the syntax/indentation error and return ONE complete, corrected, "
+                "self-contained Python 3.12 script inside a single ```python ... ``` block "
+                "with zero leading block indentation."
+            )
+            repaired_raw = await llm_client.complete(
+                role_alias,
+                get_system_prompt(node_name, domain),
+                repair_prompt,
+            )
+            repaired_code = _extract_python_code(repaired_raw)
+            summary = f"Pre-execution {type(exc).__name__} detected; ran 1-shot syntax self-repair."
+            repo.log_iteration(
+                mission_id,
+                iteration,
+                node_name,
+                summary,
+                {"syntax_error": err_detail, "repaired": bool(repaired_code.strip())},
+            )
+            await emit(
+                mission_id,
+                iteration,
+                node_name,
+                "self_repair",
+                summary,
+                {"error_type": type(exc).__name__},
+            )
+            return repaired_code if repaired_code.strip() else code
+
+    async def _run_sandbox_with_self_repair(
+        *,
+        code: str,
+        mission_id: str,
+        iteration: int,
+        domain: str,
+        node_name: str,
+        role_alias: str,
+        title: str,
+        params: dict[str, Any],
+        seed: int,
+        use_gpu: bool,
+    ) -> tuple[str, dict[str, Any]]:
+        """Run code in sandbox with 1-shot pre-run syntax & post-run runtime self-repair."""
+        checked_code = await _maybe_repair_syntax(
+            code,
+            mission_id=mission_id,
+            iteration=iteration,
+            domain=domain,
+            node_name=node_name,
+            role_alias=role_alias,
+        )
+        result_dict = await _run_in_sandbox(
+            sandbox,
+            mission_id=mission_id,
+            iteration=iteration,
+            title=title,
+            code=checked_code,
+            params=params,
+            seed=seed,
+            use_gpu=use_gpu,
+        )
+        exit_code = int(result_dict.get("exit_code", 0 if result_dict.get("success") else 1))
+        failed = (not bool(result_dict.get("success", False))) or exit_code != 0
+        stderr = str(result_dict.get("stderr") or "")
+        err_kind = _detect_repairable_runtime_error(stderr) if failed else None
+        if not err_kind:
+            return checked_code, result_dict
+
+        # Persist & log initial failed attempt before 1-shot self-repair retry
+        attempt1_title = f"{title} [attempt 1]"
+        attempt1_params = {**params, "attempt": 1, "repairable_error": err_kind}
+        result_dict["title"] = attempt1_title
+        _persist_experiment(
+            repo, mission_id, iteration, attempt1_title, result_dict, attempt1_params
+        )
+        repair_summary = (
+            f"Attempt 1 ({result_dict.get('run_id', '?')}) failed with {err_kind}; "
+            "triggering 1-shot self-repair retry."
+        )
+        repo.log_iteration(
+            mission_id,
+            iteration,
+            node_name,
+            repair_summary,
+            {
+                "attempt1_run_id": result_dict.get("run_id"),
+                "error_type": err_kind,
+                "exit_code": exit_code,
+                "stderr_tail": stderr[-800:],
+            },
+        )
+        await emit(
+            mission_id,
+            iteration,
+            node_name,
+            "self_repair",
+            repair_summary,
+            {"attempt1_run_id": result_dict.get("run_id"), "error_type": err_kind},
+        )
+
+        repair_prompt = (
+            f"Your Python script failed in the sandbox with exit_code={exit_code} ({err_kind}).\n\n"
+            f"Exact stderr traceback:\n```\n{stderr[-3000:]}\n```\n\n"
+            f"Original script:\n```python\n{checked_code[:6000]}\n```\n\n"
+            "Fix this exact error and return ONE complete, corrected, self-contained "
+            "Python 3.12 script inside a single ```python ... ``` block with zero leading "
+            "block indentation."
+        )
+        repaired_raw = await llm_client.complete(
+            role_alias,
+            get_system_prompt(node_name, domain),
+            repair_prompt,
+        )
+        repaired_code = _extract_python_code(repaired_raw)
+        if not repaired_code.strip():
+            return checked_code, result_dict
+
+        retry_params = {
+            **params,
+            "attempt": 2,
+            "self_repaired_from": result_dict.get("run_id"),
+            "repaired_error": err_kind,
+        }
+        retry_result = await _run_in_sandbox(
+            sandbox,
+            mission_id=mission_id,
+            iteration=iteration,
+            title=f"{title} [self-repair]",
+            code=repaired_code,
+            params=retry_params,
+            seed=seed,
+            use_gpu=use_gpu,
+        )
+        return repaired_code, retry_result
 
     # ------------------------------------------------------------------
     # Node 1: Principal Researcher
@@ -619,6 +952,7 @@ def build_research_graph(
             return {
                 "approved": True,
                 "pending_approval": None,
+                "resume_at_approval": False,
                 "trace": append_trace(state, "approval_gate", summary),
             }
 
@@ -637,6 +971,7 @@ def build_research_graph(
                 return {
                     "approved": True,
                     "pending_approval": req,
+                    "resume_at_approval": False,
                     "trace": append_trace(state, "approval_gate", summary),
                 }
             if req.get("decision") == "rejected":
@@ -652,6 +987,7 @@ def build_research_graph(
                 return {
                     "approved": False,
                     "pending_approval": req,
+                    "resume_at_approval": False,
                     "critiques": critiques,
                     "trace": append_trace(state, "approval_gate", summary),
                 }
@@ -675,6 +1011,25 @@ def build_research_graph(
                     "(require_approval_each_iter=True)."
                 )
 
+            resume_state = json.loads(
+                json.dumps(
+                    {
+                        "iteration": iteration,
+                        "hypotheses": list(state.get("hypotheses") or []),
+                        "current_plan": str(state.get("current_plan") or ""),
+                        "literature_context": list(state.get("literature_context") or []),
+                        "failed_history": list(state.get("failed_history") or []),
+                        "math_formulation": str(state.get("math_formulation") or ""),
+                        "critiques": list(state.get("critiques") or []),
+                        "experiment_results": list(state.get("experiment_results") or []),
+                        "verification_results": list(state.get("verification_results") or []),
+                        "use_gpu": use_gpu,
+                        "use_openhands": use_openhands,
+                        "pending_approval": None,
+                    },
+                    default=str,
+                )
+            )
             pending = repo.create_approval(
                 mission_id=mission_id,
                 iteration=iteration,
@@ -685,6 +1040,7 @@ def build_research_graph(
                     "use_gpu": use_gpu,
                     "use_openhands": use_openhands,
                     "plan_preview": (state.get("current_plan") or "")[:600],
+                    "resume_state": resume_state,
                 },
             )
 
@@ -704,6 +1060,7 @@ def build_research_graph(
         return {
             "approved": False,
             "pending_approval": pending,
+            "resume_at_approval": False,
             "trace": append_trace(state, "approval_gate", summary),
         }
 
@@ -780,12 +1137,14 @@ def build_research_graph(
                 "metrics", {"changed_files": len(result_dict.get("changed_files") or [])}
             )
         else:
-            result_dict = await _run_in_sandbox(
-                sandbox,
+            code, result_dict = await _run_sandbox_with_self_repair(
+                code=code,
                 mission_id=mission_id,
                 iteration=iteration,
+                domain=domain,
+                node_name="coding_experiment_agent",
+                role_alias=ROLE_CODER,
                 title=exp_title,
-                code=code,
                 params=exp_params,
                 seed=42 + iteration,
                 use_gpu=use_gpu,
@@ -960,12 +1319,14 @@ def build_research_graph(
             "role": "independent_verifier",
             "verifies_run_id": latest_exp.get("run_id"),
         }
-        ver_result = await _run_in_sandbox(
-            sandbox,
+        ver_code, ver_result = await _run_sandbox_with_self_repair(
+            code=ver_code,
             mission_id=mission_id,
             iteration=iteration,
+            domain=domain,
+            node_name="independent_verifier",
+            role_alias=ROLE_VERIFIER,
             title=ver_title,
-            code=ver_code,
             params=ver_params,
             seed=1000 + iteration,
             use_gpu=False,
@@ -1049,6 +1410,7 @@ def build_research_graph(
             "needs_revision": False,
             "approved": False,
             "pending_approval": None,
+            "resume_at_approval": False,
             "trace": append_trace(state, "advance_iteration", summary),
         }
 
@@ -1242,7 +1604,14 @@ def build_research_graph(
     # ------------------------------------------------------------------
     # Assemble LangGraph StateGraph
     # ------------------------------------------------------------------
-    graph = StateGraph(ResearchState)
+    def route_entry(state: _GraphResearchState) -> str:
+        if state.get("resume_at_approval") or (state.get("config") or {}).get(
+            "_resume_at_approval"
+        ):
+            return "approval_gate"
+        return "principal_researcher"
+
+    graph = StateGraph(_GraphResearchState)
     graph.add_node("principal_researcher", principal_researcher)
     graph.add_node("literature_scout", literature_scout)
     graph.add_node("math_control_specialist", math_control_specialist)
@@ -1253,7 +1622,14 @@ def build_research_graph(
     graph.add_node("advance_iteration", advance_iteration)
     graph.add_node("research_librarian", research_librarian)
 
-    graph.add_edge(START, "principal_researcher")
+    graph.add_conditional_edges(
+        START,
+        route_entry,
+        {
+            "principal_researcher": "principal_researcher",
+            "approval_gate": "approval_gate",
+        },
+    )
     graph.add_edge("principal_researcher", "literature_scout")
     graph.add_edge("literature_scout", "math_control_specialist")
     graph.add_edge("math_control_specialist", "approval_gate")

@@ -67,6 +67,23 @@ def get_domain_guidelines(domain: str) -> str:
     return _DEFAULT_DOMAIN_STANDARD
 
 
+_PYTHON_API_GUARDRAILS = (
+    "PYTHON SCIENTIFIC & ROBOTICS API GUARDRAILS:\n"
+    "- `scipy.linalg.solve_continuous_are(A, B, Q, R)` and "
+    "`scipy.linalg.solve_discrete_are(A, B, Q, R)` return a SINGLE 2D ndarray `P` "
+    "(NEVER unpack as `P, S, K = ...`). Compute the LQR gain explicitly: "
+    "`K = np.linalg.solve(R + B.T @ P @ B, B.T @ P @ A)` (discrete-time) or "
+    "`K = np.linalg.solve(R, B.T @ P)` (continuous-time).\n"
+    "- `control.ctrb`, `control.obsv`, `control.lqr`, and `control.dlqr` live in "
+    "`import control` (NEVER import them from `scipy.linalg`).\n"
+    "- `scipy.signal.cont2discrete((A, B, C, D), dt)` returns a 5-tuple "
+    "`(Ad, Bd, Cd, Dd, dt)` (NOT an object with `.A`).\n"
+    "- Output ONE complete, self-contained runnable Python 3.12 script inside a single "
+    "```python ... ``` block with zero leading block indentation. Write structured scalar "
+    "metrics to `metrics.json` in the current working directory and save any `.png` plots "
+    "to `./artifacts/` (calling `os.makedirs('artifacts', exist_ok=True)` first)."
+)
+
 _ROLE_TEMPLATES: dict[str, str] = {
     "principal_researcher": (
         "You are the Principal Researcher leading an autonomous scientific lab on NVIDIA Jetson "
@@ -98,15 +115,17 @@ _ROLE_TEMPLATES: dict[str, str] = {
         "You are the Scientific Computing & Experiment Engineer. Write a single self-contained, "
         "deterministic Python 3.12 script that executes in the Thor Lab sandbox.\n"
         "Requirements:\n"
-        "- Use only standard library plus numpy, scipy, sympy, matplotlib (Agg backend) "
+        "- Use only standard library plus numpy, scipy, sympy, control, matplotlib (Agg backend) "
         "if needed.\n"
         "- Set explicit random seeds.\n"
         "- Write key scalar metrics to `metrics.json` in the current working directory (or print a "
-        "final JSON line prefixed with `METRICS_JSON:`) and save any plots as `.png` files in the "
-        "current working directory.\n"
+        "final JSON line prefixed with `METRICS_JSON:`) and save any plots as `.png` files in "
+        "`./artifacts/`.\n"
         "- Include baseline comparison, sanity assertions, and clean error reporting.\n\n"
+        "{api_guardrails}\n\n"
         "{domain_guidelines}\n\n"
-        "Return your script inside a single ```python ... ``` fenced code block."
+        "Return your script inside a single ```python ... ``` fenced code block with zero leading "
+        "block indentation."
     ),
     "adversarial_reviewer": (
         "You are the Adversarial Scientific Reviewer. Your SOLE goal is to falsify the current "
@@ -130,9 +149,12 @@ _ROLE_TEMPLATES: dict[str, str] = {
         "analytical limit, or adversarial random seeds / perturbed parameters.\n"
         "- Exit with code 0 ONLY if all verification checks pass; raise AssertionError or exit "
         "non-zero if any check fails.\n"
-        '- Write verification metrics to `metrics.json` including `"verified": true/false`.\n\n'
+        '- Write verification metrics to `metrics.json` including `"verified": true/false` and '
+        "save any diagnostic plots to `./artifacts/`.\n\n"
+        "{api_guardrails}\n\n"
         "{domain_guidelines}\n\n"
-        "Return your verification script inside a single ```python ... ``` fenced code block."
+        "Return your verification script inside a single ```python ... ``` fenced code block with "
+        "zero leading block indentation."
     ),
     "research_librarian": (
         "You are the Research Librarian & Epistemic Auditor. Synthesize the mission's evidence "
@@ -165,4 +187,7 @@ def get_system_prompt(node_name: str, domain: str) -> str:
     guidelines = get_domain_guidelines(domain)
     if template is None:
         return f"You are a scientific research specialist.\n\n{guidelines}"
-    return template.format(domain_guidelines=guidelines)
+    return template.format(
+        domain_guidelines=guidelines,
+        api_guardrails=_PYTHON_API_GUARDRAILS,
+    )

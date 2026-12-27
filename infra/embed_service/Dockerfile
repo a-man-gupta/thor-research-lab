@@ -18,13 +18,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3.12-venv \
         curl \
         ca-certificates \
+        libgomp1 \
+        libnuma1 \
+        libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
 RUN uv venv --python 3.12 "${VIRTUAL_ENV}" \
     && uv pip install --python "${VIRTUAL_ENV}/bin/python" \
-        --extra-index-url https://pypi.jetson-ai-lab.io/sbsa/cu130 \
+        --index-url https://download.pytorch.org/whl/cu130 \
         torch \
     && uv pip install --python "${VIRTUAL_ENV}/bin/python" \
         "fastapi>=0.115" \

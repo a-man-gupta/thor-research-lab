@@ -10,15 +10,25 @@ services:
     container_name: thor-openhands
     restart: unless-stopped
     network_mode: host
+    group_add:
+      - "${DOCKER_GID:-979}"
     security_opt:
       - no-new-privileges:true
+    command:
+      - uvicorn
+      - openhands.server.listen:app
+      - --host
+      - 127.0.0.1
+      - --port
+      - "${OPENHANDS_PORT:-3000}"
     environment:
-      - SANDBOX_RUNTIME_CONTAINER_IMAGE=${OPENHANDS_RUNTIME_IMAGE:-docker.all-hands.dev/all-hands-ai/runtime:0.32-nikolaik}
+      - SANDBOX_RUNTIME_CONTAINER_IMAGE=${OPENHANDS_RUNTIME_IMAGE:-ghcr.io/all-hands-ai/runtime:0.32-nikolaik}
       - LLM_BASE_URL=${OPENHANDS_LLM_BASE_URL:-http://127.0.0.1:8080/v1}
       - LLM_MODEL=${OPENHANDS_LLM_MODEL:-openai/lab/coder}
       - LLM_API_KEY=${OPENHANDS_LLM_API_KEY:-thor-local-router}
       - WORKSPACE_BASE=${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/workspaces
       - WORKSPACE_MOUNT_PATH=${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/workspaces
+      - FILE_STORE_PATH=/.openhands-state
       - HOST=127.0.0.1
       - UVICORN_HOST=127.0.0.1
       - OPENHANDS_PORT=${OPENHANDS_PORT:-3000}
@@ -29,7 +39,7 @@ services:
     volumes:
       # Strict workspace-only host mount (never mount host root or $HOME)
       - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/workspaces:/opt/workspace_base:rw
-      - openhands_state:/.openhands
+      - ${THOR_DATA_DIR:-/home/profziad-thor-128gb-devkit/thor-lab-data}/openhands_state:/.openhands-state:rw
       # Docker socket required if OpenHands launches isolated runtime containers
       - /var/run/docker.sock:/var/run/docker.sock
     mem_limit: 4g
@@ -39,6 +49,3 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
-
-volumes:
-  openhands_state:

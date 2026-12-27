@@ -31,6 +31,12 @@ interface Telemetry {
       [key: string]: unknown;
     };
   };
+  openhands?: {
+    online: boolean;
+    url?: string;
+    http_status?: number;
+    error?: string;
+  };
 }
 
 interface Mission {
@@ -166,6 +172,7 @@ export default function App(): React.ReactElement {
   const [newDomain, setNewDomain] = useState<"ml_cs_math" | "robotics_control">("ml_cs_math");
   const [newMaxIter, setNewMaxIter] = useState(4);
   const [newUseGpu, setNewUseGpu] = useState(false);
+  const [newAllowOpenHands, setNewAllowOpenHands] = useState(false);
   const [newRequireApproval, setNewRequireApproval] = useState(false);
   const [newRunNow, setNewRunNow] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -293,6 +300,7 @@ export default function App(): React.ReactElement {
           domain: newDomain,
           max_iterations: newMaxIter,
           use_gpu: newUseGpu,
+          allow_openhands: newAllowOpenHands,
           require_approval_each_iter: newRequireApproval,
           run_now: newRunNow,
         }),
@@ -456,6 +464,16 @@ export default function App(): React.ReactElement {
                 : "Offline"}
             </span>
           </div>
+
+          <div className="metric-pill">
+            <span className="metric-label">OpenHands</span>
+            <span
+              className={`status-dot ${telemetry?.openhands?.online ? "online" : "offline"}`}
+            />
+            <span className="metric-val">
+              {telemetry?.openhands?.online ? "Online" : "Offline"}
+            </span>
+          </div>
         </div>
       </header>
 
@@ -510,6 +528,14 @@ export default function App(): React.ReactElement {
                     onChange={(e) => setNewUseGpu(e.target.checked)}
                   />
                   GPU
+                </label>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={newAllowOpenHands}
+                    onChange={(e) => setNewAllowOpenHands(e.target.checked)}
+                  />
+                  Allow OpenHands
                 </label>
                 <label>
                   <input
@@ -795,51 +821,58 @@ export default function App(): React.ReactElement {
                   </div>
                 )}
                 <div className="approval-list">
-                  {allApprovals.map((ap) => (
-                    <div key={ap.id} className={`approval-card decision-${ap.decision}`}>
-                      <div className="approval-head">
-                        <span className={`badge decision-${ap.decision}`}>{ap.decision}</span>
-                        <strong className="text-mono">{ap.action_type}</strong>
-                        <span className="text-mono muted">
-                          mission:{ap.mission_id.slice(0, 10)} · iter {ap.iteration}
-                        </span>
-                      </div>
-                      <p>{ap.description}</p>
-                      {ap.payload_json && Object.keys(ap.payload_json).length > 0 && (
-                        <pre className="metrics-box text-mono">
-                          {JSON.stringify(ap.payload_json, null, 2)}
-                        </pre>
-                      )}
-                      {ap.decision === "pending" ? (
-                        <div className="approval-controls">
-                          <input
-                            type="text"
-                            placeholder="Optional reviewer note..."
-                            value={reviewerNotes[ap.id] || ""}
-                            onChange={(e) =>
-                              setReviewerNotes((prev) => ({ ...prev, [ap.id]: e.target.value }))
-                            }
-                          />
-                          <button
-                            className="btn-approve"
-                            onClick={() => void handleApprovalDecision(ap.id, "approved")}
-                          >
-                            Approve &amp; Resume
-                          </button>
-                          <button
-                            className="btn-reject"
-                            onClick={() => void handleApprovalDecision(ap.id, "rejected")}
-                          >
-                            Reject
-                          </button>
+                  {allApprovals.map((ap) => {
+                    const displayPayload = Object.fromEntries(
+                      Object.entries(ap.payload_json || {}).filter(
+                        ([key]) => key !== "resume_state"
+                      )
+                    );
+                    return (
+                      <div key={ap.id} className={`approval-card decision-${ap.decision}`}>
+                        <div className="approval-head">
+                          <span className={`badge decision-${ap.decision}`}>{ap.decision}</span>
+                          <strong className="text-mono">{ap.action_type}</strong>
+                          <span className="text-mono muted">
+                            mission:{ap.mission_id.slice(0, 10)} · iter {ap.iteration}
+                          </span>
                         </div>
-                      ) : (
-                        ap.reviewer_note && (
-                          <div className="muted">Reviewer note: {ap.reviewer_note}</div>
-                        )
-                      )}
-                    </div>
-                  ))}
+                        <p>{ap.description}</p>
+                        {Object.keys(displayPayload).length > 0 && (
+                          <pre className="metrics-box text-mono">
+                            {JSON.stringify(displayPayload, null, 2)}
+                          </pre>
+                        )}
+                        {ap.decision === "pending" ? (
+                          <div className="approval-controls">
+                            <input
+                              type="text"
+                              placeholder="Optional reviewer note..."
+                              value={reviewerNotes[ap.id] || ""}
+                              onChange={(e) =>
+                                setReviewerNotes((prev) => ({ ...prev, [ap.id]: e.target.value }))
+                              }
+                            />
+                            <button
+                              className="btn-approve"
+                              onClick={() => void handleApprovalDecision(ap.id, "approved")}
+                            >
+                              Approve &amp; Resume
+                            </button>
+                            <button
+                              className="btn-reject"
+                              onClick={() => void handleApprovalDecision(ap.id, "rejected")}
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        ) : (
+                          ap.reviewer_note && (
+                            <div className="muted">Reviewer note: {ap.reviewer_note}</div>
+                          )
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </section>
             </div>
